@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block content %}
+{% if error %}
+  <div class="alert error"><strong>无法补跑：</strong>{{ error }}</div>
+{% endif %}
+
+{% if view %}
+<section class="panel">
+  <div class="row-split">
+    <h2 class="mono">{{ view.namespace }}/{{ view.name }}</h2>
+    <span class="badge danger">Failed 终态</span>
+  </div>
+  <p class="small muted">
+    原 Job UID <span class="mono">{{ view.short_uid }}</span> ·
+    共 {{ view.completions }} 片 · 镜像 <span class="mono">{{ view.image }}</span>
+    {% if view.failed_message %}<br>失败状况：{{ view.failed_message }}{% endif %}
+  </p>
+  <div class="alert info">
+    {{ view.message }}
+    补跑 Job 为普通（非 Indexed）Job，沿用原 Pod 模板，容器经
+    <span class="mono">JOB_COMPLETION_INDEX</span> 读到原分片号；原 Job 保留不动。
+  </div>
+  <div class="actions">
+    {% if view.retryable %}
+      <form method="post" action="/retry/{{ view.namespace }}/{{ view.name }}/run">
+        <button class="primary" type="submit">补跑缺片（{{ view.retryable | length }} 片）</button>
+      </form>
+    {% endif %}
+    <a class="button ghost" href="/retry/{{ view.namespace }}/{{ view.name }}">重新读取</a>
+    <a class="button ghost" href="/">返回值班台</a>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="grid">
+    <div class="stat"><div class="num">{{ view.counts.total }}</div><div class="cap">总分片</div></div>
+    <div class="stat ok"><div class="num">{{ view.counts.done }}</div><div class="cap">已成功（跳过）</div></div>
+    <div class="stat"><div class="num">{{ view.counts.exists }}</div><div class="cap">已有补跑 Job</div></div>
+    <div class="stat {{ 'warn' if view.counts.pending else '' }}"><div class="num">{{ view.counts.pending }}</div><div class="cap">待补建</div></div>
+    <div class="stat {{ 'danger' if view.counts.failed else '' }}"><div class="num">{{ view.counts.failed }}</div><div class="cap">创建失败</div></div>
+    <div class="stat {{ 'warn' if view.counts.uncertain else '' }}"><div class="num">{{ view.counts.uncertain }}</div><div class="cap">结果待确认</div></div>
+    <div class="stat {{ 'danger' if view.counts.conflict else '' }}"><div class="num">{{ view.counts.conflict }}</div><div class="cap">名称冲突</div></div>
+  </div>
+</section>
+
+<section class="panel">
+  <h3>各分片补跑情况</h3>
+  <table>
+    <thead>
+      <tr><th>分片索引</th><th>状态</th><th>补跑 Job</th><th>说明</th></tr>
+    </thead>
+    <tbody>
+      {% for row in view.shards %}
+        <tr>
+          <td class="mono">{{ row.index }}</td>
+          <td><span class="badge {{ row.state.tone }}">{{ row.state.label }}</span></td>
+          <td class="mono small">
+            {% if row.state.value in ('exists', 'created', 'conflict') %}
+              {{ row.job_name }}
+            {% elif row.state.value in ('pending', 'failed', 'uncertain') %}
+              <span class="muted">{{ row.job_name }}</span>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="small">{{ row.message }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="small muted" style="margin-bottom:0">
+    补跑 Job 名由原 Job UID 与分片索引确定性推出：同一原 Job 的同一片永远对应同一个
+    Job，重复点击、并发提交或值班台重启都不会重复创建。同名但来源不符的对象会标为
+    「名称冲突」，不会被覆盖或收养。
+  </p>
+</section>
+{% else %}
+<section class="panel">
+  <h2>无法显示补跑页面</h2>
+  <p class="muted">请确认命名空间与 Job 名称，且作业满足：Indexed、Failed 终态、单容器、不超过 64 片。</p>
+  <a class="button" href="/">返回值班台</a>
+</section>
+{% endif %}
+{% endblock %}

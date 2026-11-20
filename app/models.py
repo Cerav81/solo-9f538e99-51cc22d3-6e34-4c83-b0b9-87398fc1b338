@@ -242,3 +242,128 @@ class Round:
             "deferred": len(self.deferred),
             "exempt": len(self.exempt),
         }
+
+# -- 补跑缺片（Indexed Job 缺片补跑） ----------------------------------------
+#
+# Labels/annotations the console stamps on every retry Job it creates.  They
+# are the identity of a retry Job: an object at the deterministic name that
+# does not carry these markers belongs to somebody else and is reported as a
+# conflict instead of being adopted.
+RETRY_LABEL_MANAGED_BY = "drain-console/managed-by"
+RETRY_MANAGED_BY_VALUE = "shard-retry"
+RETRY_LABEL_ORIGIN_UID = "drain-console/origin-uid"
+RETRY_LABEL_ORIGIN_INDEX = "drain-console/origin-index"
+RETRY_ANNOTATION_ORIGIN_JOB = "drain-console/origin-job"
+
+# Hard cap accepted by the console, per the duty rules.
+RETRY_MAX_SHARDS = 64
+
+
+def retry_labels_match(labels: dict[str, str] | None, uid: str, index: int) -> bool:
+    """True when the object carries this console's markers for (uid, index)."""
+    labels = labels or {}
+    return (
+        labels.get(RETRY_LABEL_MANAGED_BY) == RETRY_MANAGED_BY_VALUE
+        and labels.get(RETRY_LABEL_ORIGIN_UID) == uid
+        and labels.get(RETRY_LABEL_ORIGIN_INDEX) == str(index)
+    )
+
+
+class ShardState(str, Enum):
+    DONE = "done"  # 原 Job 中已成功
+    EXISTS = "exists"  # 补跑 Job 已存在（此前或并发创建）
+    CREATED = "created"  # 本次补跑新建
+    PENDING = "pending"  # 缺片，尚未补建
+    FAILED = "failed"  # 创建失败（服务器给了明确答复）
+    UNCERTAIN = "uncertain"  # 应答丢失，结果待确认
+    CONFLICT = "conflict"  # 同名对象来源不符
+
+    @property
+    def label(self) -> str:
+        return {
+            ShardState.DONE: "已成功",
+            ShardState.EXISTS: "已有补跑 Job",
+            ShardState.CREATED: "本次新建",
+            ShardState.PENDING: "待补建",
+            ShardState.FAILED: "创建失败",
+            ShardState.UNCERTAIN: "结果待确认",
+            ShardState.CONFLICT: "名称冲突",
+        }[self]
+
+    @property
+    def tone(self) -> str:
+        return {
+            ShardState.DONE: "ok",
+            ShardState.EXISTS: "info",
+            ShardState.CREATED: "ok",
+            ShardState.PENDING: "neutral",
+            ShardState.FAILED: "danger",
+            ShardState.UNCERTAIN: "warn",
+            ShardState.CONFLICT: "danger",
+        }[self]
+
+
+@dataclass
+class ShardRow:
+    """One completion index of the original Job and its retry situation."""
+
+    index: int
+    state: ShardState
+    job_name: str = ""
+    message: str = ""
+
+    @property
+    def retryable(self) -> bool:
+        """States a 补跑 pass will (re)attempt.
+
+        Conflicts are deliberately excluded: a same-named foreign object needs
+        a human decision, not another create that would 409 again.
+        """
+        return self.state in (
+            ShardState.PENDING,
+            ShardState.FAILED,
+            ShardState.UNCERTAIN,
+        )
+
+
+@dataclass
+class RetryView:
+    """Page model for one failed Indexed Job."""
+
+    namespace: str
+    name: str
+    uid: str
+    completions: int
+    failed_message: str
+    image: str
+    shards: list[ShardRow] = field(default_factory=list)
+    message: str = ""
+    updated_at: str = ""
+
+    @property
+    def short_uid(self) -> str:
+        return self.uid[:8]
+
+    def by_state(self, state: ShardState) -> list[ShardRow]:
+        return [row for row in self.shards if row.state is state]
+
+    @property
+    def completed_count(self) -> int:
+        return len(self.by_state(ShardState.DONE))
+
+    @property
+    def retryable(self) -> list[ShardRow]:
+        return [row for row in self.shards if row.retryable]
+
+    @property
+    def counts(self) -> dict[str, int]:
+        return {
+            "total": self.completions,
+            "done": self.completed_count,
+            "exists": len(self.by_state(ShardState.EXISTS))
+            + len(self.by_state(ShardState.CREATED)),
+            "pending": len(self.by_state(ShardState.PENDING)),
+            "failed": len(self.by_state(ShardState.FAILED)),
+            "uncertain": len(self.by_state(ShardState.UNCERTAIN)),
+            "conflict": len(self.by_state(ShardState.CONFLICT)),
+        }

@@ -24,7 +24,7 @@ from pathlib import Path
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
-from .models import NodeInfo, Pod, PodBudget
+from .models import NodeInfo, Pod, PodBudget, retry_labels_match
 
 
 class KubeError(RuntimeError):
@@ -37,6 +37,29 @@ class EvictionBlocked(Exception):
 
 class EvictionConflict(Exception):
     """The pod object changed or vanished between listing and evicting."""
+
+
+class RetryCreateUncertain(Exception):
+    """The create response never arrived; the retry Job may or may not exist.
+
+    A truncated or lost HTTP response is not a refusal: the API server may
+    have persisted the Job.  The caller must mark the shard as "结果待确认"
+    and let the next reconciliation (list + deterministic name) settle it.
+    """
+
+
+class RetryNameConflict(Exception):
+    """A same-named object exists but was not created by this console."""
+
+    def __init__(self, name: str, namespace: str, existing_uid: str, detail: str = ""):
+        self.name = name
+        self.namespace = namespace
+        self.existing_uid = existing_uid
+        message = (
+            f"{namespace}/{name} 已被其他对象占用（UID {existing_uid[:8]}）"
+            + (f"，{detail}" if detail else "")
+        )
+        super().__init__(message)
 
 
 def _controller_kind(pod: client.V1Pod) -> str:
@@ -138,6 +161,7 @@ class KubeClient:
         self._api = api
         self.core = client.CoreV1Api(api)
         self.policy = client.PolicyV1Api(api)
+        self.batch = client.BatchV1Api(api)
 
     # -- construction ------------------------------------------------------
     @classmethod
@@ -346,4 +370,101 @@ class KubeClient:
             raise KubeError(
                 f"驱逐 {pod.namespace}/{pod.name} 失败: {exc.status} "
                 f"{_status_message(exc)}"
+            ) from exc
+
+    # -- Jobs（补跑缺片） ----------------------------------------------------
+    # Every call carries an explicit timeout: a create whose answer never
+    # arrives must surface as RetryCreateUncertain, not as a hung request.
+    _JOB_TIMEOUT = (5, 30)
+
+    def get_job(self, namespace: str, name: str) -> client.V1Job | None:
+        try:
+            return self.batch.read_namespaced_job(
+                name, namespace, _request_timeout=self._JOB_TIMEOUT
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise KubeError(
+                f"读取 Job {namespace}/{name} 失败: {exc.status} {_status_message(exc)}"
+            ) from exc
+
+    def list_jobs(self, namespace: str) -> list[client.V1Job]:
+        """All Jobs in one namespace.
+
+        One list keeps the reconciliation cheap: it finds both the retry Jobs
+        this console already created and any foreign object squatting on a
+        deterministic retry name.
+        """
+        try:
+            page = self.batch.list_namespaced_job(
+                namespace, _request_timeout=self._JOB_TIMEOUT
+            )
+            return list(page.items or [])
+        except ApiException as exc:
+            raise KubeError(
+                f"读取命名空间 {namespace} 的 Job 列表失败: {exc.status} "
+                f"{_status_message(exc)}"
+            ) from exc
+
+    def create_retry_job(self, job: client.V1Job, uid: str, index: int) -> str:
+        """Create one retry Job; return ``"created"`` or ``"exists"``.
+
+        The name is deterministic per (original UID, index), so an
+        ``AlreadyExists`` answer is normal: it means a previous attempt whose
+        response was lost, or a concurrent submit, already made it.  The
+        existing object is adopted only when it carries this console's origin
+        markers for the same (uid, index); anything else is a conflict.
+
+        * 409 + matching markers -> ``"exists"`` (idempotent success)
+        * 409 + foreign object -> ``RetryNameConflict``
+        * any other HTTP answer -> ``KubeError`` (the server answered)
+        * no usable answer at all -> ``RetryCreateUncertain``
+        """
+        name = job.metadata.name
+        namespace = job.metadata.namespace
+        try:
+            self.batch.create_namespaced_job(
+                namespace, job, _request_timeout=self._JOB_TIMEOUT
+            )
+            return "created"
+        except ApiException as exc:
+            if exc.status == 409:
+                existing = self.get_job(namespace, name)
+                if existing is not None and retry_labels_match(
+                    (existing.metadata.labels if existing.metadata else None),
+                    uid,
+                    index,
+                ):
+                    return "exists"
+                if existing is None:
+                    raise KubeError(
+                        f"创建补跑 Job {namespace}/{name} 返回冲突，"
+                        "但同名对象已消失；请再次补跑。"
+                    ) from exc
+                meta = existing.metadata
+                detail = ""
+                if meta and meta.labels and meta.labels.get(
+                    "drain-console/managed-by"
+                ):
+                    detail = "对象带有其他管理标记"
+                raise RetryNameConflict(
+                    name,
+                    namespace,
+                    (meta.uid if meta and meta.uid else "") or "unknown",
+                    detail,
+                ) from exc
+            if not exc.status:
+                raise RetryCreateUncertain(
+                    f"创建 {namespace}/{name} 时未得到有效应答: {exc.reason}"
+                ) from exc
+            raise KubeError(
+                f"创建补跑 Job {namespace}/{name} 失败: {exc.status} "
+                f"{_status_message(exc)}"
+            ) from exc
+        except RetryCreateUncertain:
+            raise
+        except Exception as exc:  # 连接中断 / 应答残缺：结果未知
+            raise RetryCreateUncertain(
+                f"创建 {namespace}/{name} 后应答丢失: {exc}"
             ) from exc

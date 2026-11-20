@@ -74,6 +74,19 @@
     </section>
 
     <section class="panel">
+      <h2>Job（补跑缺片演练）</h2>
+      <table>
+        <thead><tr><th>Job</th><th>模式 / 分片</th><th>已成功索引</th><th>状况</th><th>故障注入</th></tr></thead>
+        <tbody id="jobs"></tbody>
+      </table>
+      <p class="hint">
+        预置的 <span class="mono">batch/nightly-etl</span> 是 Failed 终态的 Indexed Job（8 片，0-2 与 5 已成功）。
+        在值班台「补跑缺片」中读取它即可补建缺片。故障注入按分片索引（逗号分隔）：
+        「创建前失败」返回 500 且不落对象；「丢应答」会真实创建补跑 Job 但丢弃 HTTP 应答。
+      </p>
+    </section>
+
+    <section class="panel">
       <h2>最近事件</h2>
       <div id="log"></div>
     </section>
@@ -142,6 +155,28 @@ async function load() {
     </tr>`;
   }).join('');
 
+  document.getElementById('jobs').innerHTML = state.jobs.map(j => {
+    const id = j.namespace + '/' + j.name;
+    const mode = `${j.completion_mode} · ${j.completions != null ? j.completions + ' 片' : '—'}`;
+    const cond = j.conditions.length ? j.conditions.map(c => badge(c, c.startsWith('Failed') ? 'danger' : 'info')).join(' ') : '<span class="muted">—</span>';
+    const origin = j.origin_job ? `<div class="hint mono">补跑自 ${j.origin_job} 分片 ${j.origin_index}</div>` : '';
+    const faultCtl = j.completion_mode === 'Indexed' ? `
+      <div class="row">
+        <input id="fail-${id}" placeholder="创建前失败,如 3,4" style="width:130px">
+        <input id="drop-${id}" placeholder="丢应答,如 6" style="width:110px">
+        <button onclick="setFaults('${id}')">应用故障</button>
+        <button onclick="act('/api/sim/jobs/${id}/faults', {fail_before: [], drop_response: []})">清除</button>
+      </div>
+      ${j.faults ? `<div class="hint">当前：${j.faults}</div>` : ''}` : '';
+    return `<tr>
+      <td class="mono">${id}${origin}<div class="hint mono">UID ${j.uid.slice(0,8)}</div></td>
+      <td class="mono">${mode}</td>
+      <td class="mono">${j.completed_indexes || '—'}</td>
+      <td>${cond}</td>
+      <td>${faultCtl}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">暂无 Job</td></tr>';
+
   document.getElementById('log').innerHTML = state.events.map(e =>
     `<div><span class="mono muted">${e.at}</span> · ${e.message}</div>`).join('') || '<div class="muted">暂无事件</div>';
 }
@@ -150,6 +185,17 @@ async function updateBudget(id) {
   const mode = document.getElementById('mode-' + id).value;
   const value = parseInt(document.getElementById('budget-' + id).value, 10);
   await act('/api/sim/budgets/' + id, {[mode]: value});
+}
+
+function parseIndexes(text) {
+  return (text || '').split(',').map(s => s.trim()).filter(Boolean).map(Number);
+}
+
+async function setFaults(id) {
+  await act('/api/sim/jobs/' + id + '/faults', {
+    fail_before: parseIndexes(document.getElementById('fail-' + id).value),
+    drop_response: parseIndexes(document.getElementById('drop-' + id).value),
+  });
 }
 
 load();

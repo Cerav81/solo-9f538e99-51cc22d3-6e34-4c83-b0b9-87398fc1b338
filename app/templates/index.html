@@ -49,6 +49,22 @@
 </section>
 
 <section class="panel">
+  <div class="row-split">
+    <h2>补跑缺片（Indexed Job）</h2>
+    <span class="muted small">读取 Failed 终态的 Indexed Job，跳过已成功分片，为缺失分片各补建一个普通 Job。</span>
+  </div>
+  <form method="post" action="/retry" class="retry-form">
+    <label>命名空间
+      <input type="text" name="namespace" value="batch" required>
+    </label>
+    <label>Job 名称
+      <input type="text" name="name" placeholder="nightly-etl" required>
+    </label>
+    <button class="primary" type="submit">查看缺片</button>
+  </form>
+</section>
+
+<section class="panel">
   <h2>排空轮次</h2>
   {% if rounds %}
     <table>

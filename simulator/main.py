@@ -9,6 +9,10 @@ where the exercise depends on them:
 * ``POST /api/v1/namespaces/{ns}/pods/{name}/eviction`` implementing the
   ``policy/v1`` Eviction subresource, including the UID precondition.
 * ``GET /apis/policy/v1/poddisruptionbudgets`` with live budget accounting.
+* ``GET/POST /apis/batch/v1/namespaces/{ns}/jobs`` for the 补跑缺片 rehearsal:
+  a seeded Indexed Job in Failed terminal state with some shards completed,
+  plus fault injection that can fail a shard's create up front or drop the
+  response after the Job was actually persisted.
 
 Eviction decisions are made under one lock against freshly computed budget
 status, so two nodes drained concurrently cannot jointly exceed a shared
@@ -16,11 +20,13 @@ PodDisruptionBudget.
 
 The ``/api/sim`` endpoints and the page at ``/`` let an operator change a
 budget, replace a pod under the same name (new UID), make a replacement ready,
-or let an evicted pod finish terminating.
+let an evicted pod finish terminating, or choose which Job shards misbehave
+when the console tries to create their retry Jobs.
 """
 
 from __future__ import annotations
 
+import copy
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -29,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -110,12 +116,54 @@ class SimNode:
     resource_version: int = 1
 
 
+@dataclass
+class SimJob:
+    """A batch/v1 Job.  ``spec``/``status`` are kept as raw JSON dicts."""
+
+    name: str
+    namespace: str
+    spec: dict[str, Any]
+    status: dict[str, Any]
+    uid: str = field(default_factory=_new_uid)
+    labels: dict[str, str] = field(default_factory=dict)
+    annotations: dict[str, str] = field(default_factory=dict)
+    resource_version: int = 1
+    creation_timestamp: str = field(default_factory=_now_iso)
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.namespace, self.name)
+
+
+@dataclass
+class JobFaults:
+    """Fault injection for retry-Job creation against one original Job.
+
+    ``fail_before``: shard indexes whose create is refused before anything is
+    persisted.  ``drop_response``: shard indexes whose Job *is* persisted but
+    whose HTTP response is then lost (truncated mid-body).
+    """
+
+    fail_before: set[int] = field(default_factory=set)
+    drop_response: set[int] = field(default_factory=set)
+
+    def describe(self) -> str:
+        parts = []
+        if self.fail_before:
+            parts.append("创建前失败: " + ",".join(map(str, sorted(self.fail_before))))
+        if self.drop_response:
+            parts.append("创建后丢应答: " + ",".join(map(str, sorted(self.drop_response))))
+        return "；".join(parts)
+
+
 class ClusterState:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.nodes: dict[str, SimNode] = {}
         self.pods: dict[tuple[str, str], SimPod] = {}
         self.pdbs: dict[tuple[str, str], SimPDB] = {}
+        self.jobs: dict[tuple[str, str], SimJob] = {}
+        self.job_faults: dict[tuple[str, str], JobFaults] = {}
         self.events: list[dict[str, Any]] = []
         self.reset()
 
@@ -125,6 +173,8 @@ class ClusterState:
             self.nodes = {name: SimNode(name=name) for name in NODE_NAMES}
             self.pods = {}
             self.pdbs = {}
+            self.jobs = {}
+            self.job_faults = {}
             self.events = []
 
             def add(
@@ -169,7 +219,83 @@ class ClusterState:
             self.pdbs[("shop", "cache-pdb")] = SimPDB(
                 name="cache-pdb", namespace="shop", selector={"app": "cache"}, min_available=1
             )
+            self._seed_failed_indexed_job()
             self._event("reset", "演练环境已恢复到初始状态")
+
+    def _seed_failed_indexed_job(self) -> None:
+        """An Indexed Job in Failed terminal state with some shards done.
+
+        ``batch/nightly-etl``: 8 shards, 0-2 and 5 succeeded, the rest are
+        missing — exactly what the 值班台「补跑缺片」flow accepts.  The pod
+        template carries the controller labels a real Job's pods would have,
+        and the container takes its shard number from JOB_COMPLETION_INDEX via
+        the downward API, so a retry Job must inject the literal value.
+        """
+        uid = _new_uid()
+        job = SimJob(
+            name="nightly-etl",
+            namespace="batch",
+            uid=uid,
+            labels={"app": "nightly-etl"},
+            spec={
+                "completionMode": "Indexed",
+                "completions": 8,
+                "parallelism": 2,
+                "backoffLimit": 2,
+                "selector": {"matchLabels": {"controller-uid": uid}},
+                "template": {
+                    "metadata": {
+                        "labels": {
+                            "app": "nightly-etl",
+                            "job-name": "nightly-etl",
+                            "controller-uid": uid,
+                            "batch.kubernetes.io/job-name": "nightly-etl",
+                            "batch.kubernetes.io/controller-uid": uid,
+                        }
+                    },
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [
+                            {
+                                "name": "worker",
+                                "image": "registry.local/etl:2.3",
+                                "env": [
+                                    {
+                                        "name": "JOB_COMPLETION_INDEX",
+                                        "valueFrom": {
+                                            "fieldRef": {
+                                                "fieldPath": "metadata.annotations["
+                                                "'batch.kubernetes.io/job-completion-index']"
+                                            }
+                                        },
+                                    }
+                                ],
+                                "resources": {
+                                    "requests": {"cpu": "100m", "memory": "128Mi"}
+                                },
+                            }
+                        ],
+                    },
+                },
+            },
+            status={
+                "startTime": "2026-01-01T00:10:00Z",
+                "succeeded": 4,
+                "failed": 6,
+                "completedIndexes": "0-2,5",
+                "conditions": [
+                    {
+                        "type": "Failed",
+                        "status": "True",
+                        "reason": "BackoffLimitExceeded",
+                        "message": "Job has reached the specified backoff limit",
+                        "lastProbeTime": "2026-01-01T01:00:00Z",
+                        "lastTransitionTime": "2026-01-01T01:00:00Z",
+                    }
+                ],
+            },
+        )
+        self.jobs[job.key] = job
 
     def _event(self, kind: str, message: str, **extra: Any) -> None:
         self.events.insert(
@@ -286,6 +412,26 @@ class ClusterState:
                 **status,
                 "disruptionsAllowed": status["disruptionsAllowed"],
             },
+        }
+
+    def job_json(self, job: SimJob) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "name": job.name,
+            "namespace": job.namespace,
+            "uid": job.uid,
+            "resourceVersion": str(job.resource_version),
+            "creationTimestamp": job.creation_timestamp,
+        }
+        if job.labels:
+            metadata["labels"] = dict(job.labels)
+        if job.annotations:
+            metadata["annotations"] = dict(job.annotations)
+        return {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": metadata,
+            "spec": copy.deepcopy(job.spec),
+            "status": copy.deepcopy(job.status),
         }
 
 
@@ -529,6 +675,119 @@ def read_pdb(namespace: str, name: str) -> Response:
         return JSONResponse(STATE.pdb_json(pdb))
 
 
+# -- batch/v1 Jobs（补跑缺片演练） --------------------------------------------
+def _label_selector_matches(labels: dict[str, str], selector: str) -> bool:
+    if not selector:
+        return True
+    for term in selector.split(","):
+        term = term.strip()
+        if not term:
+            continue
+        if "=" not in term:
+            return False
+        key, _, value = term.partition("=")
+        if labels.get(key.strip()) != value.strip():
+            return False
+    return True
+
+
+def lost_response() -> StreamingResponse:
+    """A 201 whose body dies halfway: the object was persisted, the answer lost.
+
+    The client sees a broken connection instead of a status code, which is
+    exactly the "结果待确认" situation the 值班台 must survive.
+    """
+
+    def body():
+        yield b'{"apiVersion":"batch/v1","kind":"Job","metadata":'
+        raise RuntimeError("simulated lost response")
+
+    return StreamingResponse(body(), status_code=201, media_type="application/json")
+
+
+@app.get("/apis/batch/v1/namespaces/{namespace}/jobs")
+def list_jobs(namespace: str, labelSelector: str | None = None) -> dict[str, Any]:
+    with STATE.lock:
+        items = [
+            STATE.job_json(job)
+            for job in STATE.jobs.values()
+            if job.namespace == namespace
+            and _label_selector_matches(job.labels, labelSelector or "")
+        ]
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "JobList",
+        "metadata": {"resourceVersion": "1"},
+        "items": items,
+    }
+
+
+@app.get("/apis/batch/v1/namespaces/{namespace}/jobs/{name}")
+def read_job(namespace: str, name: str) -> Response:
+    with STATE.lock:
+        job = STATE.jobs.get((namespace, name))
+        if job is None:
+            return status_response(
+                404, "NotFound", f'jobs.batch "{name}" not found'
+            )
+        return JSONResponse(STATE.job_json(job))
+
+
+@app.post("/apis/batch/v1/namespaces/{namespace}/jobs")
+async def create_job(namespace: str, request: Request) -> Response:
+    body = await request.json()
+    metadata = body.get("metadata") or {}
+    name = metadata.get("name") or ""
+    if not name:
+        return status_response(422, "Invalid", "metadata.name 不能为空")
+    annotations = metadata.get("annotations") or {}
+    labels = metadata.get("labels") or {}
+    with STATE.lock:
+        if (namespace, name) in STATE.jobs:
+            # Checked before any fault: a retry after a lost response must get
+            # a clean 409 so the console can adopt the object it already made.
+            return status_response(
+                409, "AlreadyExists", f'jobs.batch "{name}" already exists'
+            )
+        # The console marks retry Jobs with origin labels/annotations; faults
+        # are configured per original Job and shard index.
+        faults = STATE.job_faults.get(
+            (namespace, annotations.get("drain-console/origin-job", ""))
+        )
+        index_text = labels.get("drain-console/origin-index", "")
+        index = int(index_text) if index_text.isdigit() else None
+        if faults and index is not None and index in faults.fail_before:
+            STATE._event(
+                "job-create-failed",
+                f"故障注入：{namespace}/{name}（分片 {index}）创建前失败",
+            )
+            return status_response(
+                500,
+                "InternalError",
+                f"演练故障注入：分片 {index} 的补跑 Job 在创建前失败",
+            )
+        job = SimJob(
+            name=name,
+            namespace=namespace,
+            uid=_new_uid(),
+            labels=dict(metadata.get("labels") or {}),
+            annotations=dict(annotations),
+            spec=body.get("spec") or {},
+            # A real API server strips status on create; this rehearsal
+            # endpoint honours it so tests and the console can seed states.
+            status=body.get("status") or {"active": 1, "startTime": _now_iso()},
+        )
+        STATE.jobs[job.key] = job
+        STATE._event("job-create", f"创建 Job {namespace}/{name}")
+        if faults and index is not None and index in faults.drop_response:
+            STATE._event(
+                "job-response-lost",
+                f"故障注入：{namespace}/{name}（分片 {index}）已创建，但应答被丢弃",
+            )
+            return lost_response()
+        return JSONResponse(STATE.job_json(job), status_code=201)
+
+
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
     return {"status": "ok"}
@@ -576,8 +835,65 @@ def sim_state() -> dict[str, Any]:
                 }
                 for pdb in sorted(STATE.pdbs.values(), key=lambda p: (p.namespace, p.name))
             ],
+            "jobs": [
+                {
+                    "namespace": job.namespace,
+                    "name": job.name,
+                    "uid": job.uid,
+                    "completion_mode": job.spec.get("completionMode", "NonIndexed"),
+                    "completions": job.spec.get("completions"),
+                    "completed_indexes": job.status.get("completedIndexes", ""),
+                    "conditions": [
+                        f"{c.get('type')}={c.get('status')}"
+                        for c in job.status.get("conditions", [])
+                    ],
+                    "labels": job.labels,
+                    "origin_job": job.annotations.get("drain-console/origin-job", ""),
+                    "origin_index": job.labels.get("drain-console/origin-index", ""),
+                    "faults": (
+                        STATE.job_faults[(job.namespace, job.name)].describe()
+                        if (job.namespace, job.name) in STATE.job_faults
+                        else ""
+                    ),
+                }
+                for job in sorted(STATE.jobs.values(), key=lambda j: (j.namespace, j.name))
+            ],
             "events": STATE.events[:40],
         }
+
+
+@app.post("/api/sim/jobs/{namespace}/{name}/faults")
+async def set_job_faults(namespace: str, name: str, request: Request) -> Response:
+    """Choose which shard indexes misbehave when their retry Job is created.
+
+    ``fail_before``: the create is refused (HTTP 500) and nothing persists.
+    ``drop_response``: the Job persists but the HTTP response is lost.
+    Both stay in effect until replaced or cleared with empty lists.
+    """
+    body = await request.json()
+    try:
+        fail_before = {int(i) for i in body.get("fail_before", [])}
+        drop_response = {int(i) for i in body.get("drop_response", [])}
+    except (TypeError, ValueError):
+        return status_response(422, "Invalid", "fail_before / drop_response 需要整数数组")
+    with STATE.lock:
+        if (namespace, name) not in STATE.jobs:
+            return status_response(404, "NotFound", f'jobs "{name}" not found')
+        faults = JobFaults(fail_before=fail_before, drop_response=drop_response)
+        if faults.fail_before or faults.drop_response:
+            STATE.job_faults[(namespace, name)] = faults
+        else:
+            STATE.job_faults.pop((namespace, name), None)
+        STATE._event(
+            "job-faults",
+            f"{namespace}/{name} 故障注入：" + (faults.describe() or "已清除"),
+        )
+    return JSONResponse(
+        {
+            "fail_before": sorted(fail_before),
+            "drop_response": sorted(drop_response),
+        }
+    )
 
 
 @app.post("/api/sim/budgets/{namespace}/{name}")

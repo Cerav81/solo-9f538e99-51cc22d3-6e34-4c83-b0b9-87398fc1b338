@@ -19,19 +19,24 @@ from fastapi.templating import Jinja2Templates
 from .config import Settings, build_client
 from .drain import DrainError, DrainManager
 from .kube import KubeError
-from .models import DrainPhase, PodState
+from .models import DrainPhase, PodState, ShardState
+from .retry import RetryError, RetryManager
 from .store import RoundStore
 
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 
-def create_app(manager: DrainManager | None = None) -> FastAPI:
+def create_app(
+    manager: DrainManager | None = None,
+    retry_manager: RetryManager | None = None,
+) -> FastAPI:
     settings = Settings.from_env()
     app = FastAPI(title=settings.title, docs_url=None, redoc_url=None)
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
     app.state.settings = settings
     app.state.manager = manager
+    app.state.retry_manager = retry_manager
     app.state.startup_error = ""
 
     def get_manager(request: Request) -> DrainManager:
@@ -46,6 +51,17 @@ def create_app(manager: DrainManager | None = None) -> FastAPI:
                 raise
         return request.app.state.manager
 
+    def get_retry_manager(request: Request) -> RetryManager:
+        if request.app.state.retry_manager is None:
+            try:
+                request.app.state.retry_manager = RetryManager(
+                    build_client(request.app.state.settings)
+                )
+            except Exception as exc:  # surfaced on the page instead of a 500
+                request.app.state.startup_error = str(exc)
+                raise
+        return request.app.state.retry_manager
+
     def render(request: Request, template: str, **context) -> HTMLResponse:
         return templates.TemplateResponse(
             request,
@@ -56,6 +72,7 @@ def create_app(manager: DrainManager | None = None) -> FastAPI:
                 "simulator_url": os.environ.get("DRAIN_SIM_URL", ""),
                 "phase": DrainPhase,
                 "state": PodState,
+                "shard_state": ShardState,
                 **context,
             },
         )
@@ -168,6 +185,61 @@ def create_app(manager: DrainManager | None = None) -> FastAPI:
             }
             for rnd in manager.list_rounds()
         ]
+
+    # -- 补跑缺片 ------------------------------------------------------------
+    @app.post("/retry")
+    def open_retry(namespace: str = Form(...), name: str = Form(...)) -> RedirectResponse:
+        ns, nm = namespace.strip(), name.strip()
+        if not ns or not nm:
+            return RedirectResponse(
+                f"/?error={quote('命名空间与 Job 名称都不能为空')}", status_code=303
+            )
+        return RedirectResponse(f"/retry/{quote(ns)}/{quote(nm)}", status_code=303)
+
+    @app.get("/retry/{namespace}/{name}", response_class=HTMLResponse)
+    def retry_page(request: Request, namespace: str, name: str) -> HTMLResponse:
+        try:
+            view = get_retry_manager(request).inspect(namespace, name)
+            error = request.query_params.get("error", "")
+        except (RetryError, KubeError) as exc:
+            view, error = None, str(exc)
+        return render(
+            request, "retry.html", view=view, error=error, ns=namespace, job_name=name
+        )
+
+    @app.post("/retry/{namespace}/{name}/run")
+    def run_retry(request: Request, namespace: str, name: str) -> RedirectResponse:
+        target = f"/retry/{quote(namespace)}/{quote(name)}"
+        try:
+            get_retry_manager(request).run(namespace, name)
+        except (RetryError, KubeError) as exc:
+            return RedirectResponse(f"{target}?error={quote(str(exc))}", status_code=303)
+        return RedirectResponse(target, status_code=303)
+
+    @app.get("/api/retry/{namespace}/{name}", response_class=JSONResponse)
+    def api_retry(request: Request, namespace: str, name: str):
+        try:
+            view = get_retry_manager(request).inspect(namespace, name)
+        except (RetryError, KubeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return {
+            "namespace": view.namespace,
+            "name": view.name,
+            "uid": view.uid,
+            "completions": view.completions,
+            "failed_message": view.failed_message,
+            "message": view.message,
+            "counts": view.counts,
+            "shards": [
+                {
+                    "index": row.index,
+                    "state": row.state.value,
+                    "job_name": row.job_name,
+                    "message": row.message,
+                }
+                for row in view.shards
+            ],
+        }
 
     @app.get("/healthz")
     def healthz():
